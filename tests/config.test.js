@@ -63,7 +63,7 @@ test('--cdp-endpoint is checked at startup and refuses the options for a browser
   for (const endpoint of ['http://127.0.0.1:9222', 'ws://127.0.0.1:9222/devtools/browser/abc', 'http://localhost:9222', 'http://[::1]:9222'])
     assert.equal((await parseConfig(['--workspace', workspace, '--cdp-endpoint', endpoint, '--headless'])).cdpEndpoint, endpoint, endpoint);
   const loopback = /^Error: A CDP endpoint must be an explicitly configured loopback HTTP or WebSocket address\./;
-  for (const endpoint of ['not-a-url', '127.0.0.1:9222', 'http://10.0.0.5:9222', 'https://127.0.0.1:9222', 'http://user:secret@127.0.0.1:9222', 'file:///tmp/x'])
+  for (const endpoint of ['not-a-url', '127.0.0.1:9222', 'http://192.0.2.5:9222', 'https://127.0.0.1:9222', 'http://user:secret@127.0.0.1:9222', 'file:///tmp/x'])
     await assert.rejects(parseConfig(['--workspace', workspace, '--cdp-endpoint', endpoint]), loopback, endpoint);
   await assert.rejects(parseConfig(['--workspace', workspace, '--cdp-endpoint', 'not-a-url']), /Write the full address, for example http:\/\/127\.0\.0\.1:9222\./);
   const noEffect = /^Error: --cdp-endpoint attaches to a browser that is already running: --browser-executable, --browser-channel and --headed have no effect on it\.$/;
@@ -249,4 +249,79 @@ test('a dedicated profile inside the workspace is accepted', async t => {
   t.after(() => fs.rm(workspace, { recursive: true, force: true }));
   const config = await parseConfig(['--workspace', workspace, '--profile-dir', path.join(workspace, 'browser-profile')]);
   assert.equal(config.profileDir, path.join(workspace, 'browser-profile'));
+});
+
+test('parseConfig rejects empty, missing, or flag-like option values and invalid tool-names', async t => {
+  const workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'toolsengine-config-')));
+  t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+
+  for (const flag of ['--workspace', '--profile-dir', '--cdp-endpoint', '--browser-channel', '--browser-executable', '--plugin-profile', '--tool-names']) {
+    await assert.rejects(parseConfig([flag]), new RegExp(`^Error: ${flag} requires a value\\.$`), `${flag} missing`);
+    await assert.rejects(parseConfig([flag, '']), new RegExp(`^Error: ${flag} requires a value\\.$`), `${flag} empty`);
+    await assert.rejects(parseConfig([flag, '--no-browser']), new RegExp(`^Error: ${flag} requires a value\\.$`), `${flag} followed by flag`);
+  }
+
+  await assert.rejects(parseConfig(['--workspace', workspace, '--tool-names', 'camelCase']), /^Error: --tool-names must be dotted or underscore\.$/);
+  assert.equal((await parseConfig(['--help'])).help, true);
+  assert.equal((await parseConfig(['-h'])).help, true);
+  assert.equal((await parseConfig(['--version'])).version, true);
+});
+
+test('parseConfig and checkCdpEndpoint reject non-loopback hosts, wss, credentials, and lookalikes', async t => {
+  const workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'toolsengine-config-')));
+  t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+
+  const loopbackOnly = /^Error: A CDP endpoint must be an explicitly configured loopback HTTP or WebSocket address\.$/;
+  for (const endpoint of [
+    'http://example.com:9222',
+    'ws://remote.example.org:9222/devtools/browser/1',
+    'http://198.51.100.10:9222',
+    'http://0.0.0.0:9222',
+    'wss://127.0.0.1:9222',
+    'ws://user@localhost:9222',
+    'http://127.0.0.1.example.com:9222',
+  ]) {
+    assert.throws(() => configModule.checkCdpEndpoint(endpoint), loopbackOnly, `direct ${endpoint}`);
+    await assert.rejects(parseConfig(['--workspace', workspace, '--cdp-endpoint', endpoint]), loopbackOnly, `parseConfig ${endpoint}`);
+  }
+});
+
+test('parseConfig rejects mutually exclusive browser, sandbox, extension, and view-runtime options', async t => {
+  const workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'toolsengine-config-')));
+  t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+  const profile = path.join(workspace, 'profile');
+
+  for (const args of [
+    ['--no-browser', '--cdp-endpoint', 'http://127.0.0.1:9222'],
+    ['--no-browser', '--browser-extension'],
+    ['--no-browser', '--browser-channel', 'chrome'],
+    ['--no-browser', '--browser-executable', process.execPath],
+    ['--no-browser', '--chrome-hidden'],
+    ['--no-browser', '--firefox-hidden'],
+    ['--no-browser', '--private-display'],
+  ]) {
+    await assert.rejects(parseConfig(['--workspace', workspace, ...args]), /^Error: --no-browser cannot be combined with browser configuration\.$/, args.join(' '));
+  }
+
+  for (const args of [
+    ['--no-browser', '--no-browser-sandbox'],
+    ['--cdp-endpoint', 'http://127.0.0.1:9222', '--no-browser-sandbox'],
+    ['--browser-extension', '--no-browser-sandbox'],
+  ]) {
+    await assert.rejects(parseConfig(['--workspace', workspace, ...args]), /--no-browser-sandbox applies only to a browser that ToolsEngine starts itself/, args.join(' '));
+  }
+
+  await assert.rejects(parseConfig(['--workspace', workspace, '--browser-extension', '--profile-dir', profile]), /^Error: Choose only one of --profile-dir, --cdp-endpoint or --browser-extension\.$/);
+  await assert.rejects(parseConfig(['--workspace', workspace, '--browser-extension', '--cdp-endpoint', 'http://127.0.0.1:9222']), /^Error: Choose only one of --profile-dir, --cdp-endpoint or --browser-extension\.$/);
+  await assert.rejects(parseConfig(['--workspace', workspace, '--browser-extension', '--browser-executable', process.execPath]), /--browser-extension uses the installed Chrome or Edge/);
+  await assert.rejects(parseConfig(['--workspace', workspace, '--browser-extension', '--browser-channel', 'firefox']), /^Error: --browser-extension works with --browser-channel chrome or msedge\.$/);
+  await assert.rejects(parseConfig(['--workspace', workspace, '--browser-view-runtime', workspace]), /^Error: --browser-view-runtime requires --private-display or --firefox-hidden\.$/);
+  await assert.rejects(parseConfig(['--workspace', workspace, '--desktop-left-half']), /^Error: --desktop-left-half requires --desktop-profile-root\.$/);
+
+  if (process.platform === 'linux') {
+    await assert.rejects(parseConfig(['--workspace', workspace, '--private-display', '--headed']), /Choose --headed .* or --private-display .*, not both\./);
+    await assert.rejects(parseConfig(['--workspace', workspace, '--private-display', '--cdp-endpoint', 'http://127.0.0.1:9222']), /--private-display applies only to a browser that ToolsEngine starts itself/);
+    await assert.rejects(parseConfig(['--workspace', workspace, '--private-display', '--chrome-hidden']), /--chrome-hidden runs Chrome headless with no display to show/);
+    await assert.rejects(parseConfig(['--workspace', workspace, '--private-display', '--firefox-hidden']), /--firefox-hidden already runs Firefox on a private display/);
+  }
 });
